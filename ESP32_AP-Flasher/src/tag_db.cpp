@@ -184,6 +184,7 @@ void fillNode(JsonObject& tag, const tagRecord* taginfo) {
     tag["LQI"] = taginfo->LQI;
     tag["RSSI"] = taginfo->RSSI;
     tag["temperature"] = taginfo->temperature;
+    if (taginfo->humidity) tag["humidity"] = (taginfo->humidity - 1) / 100.0;
     tag["batteryMv"] = taginfo->batteryMv;
     tag["hwType"] = taginfo->hwType;
     tag["wakeupReason"] = taginfo->wakeupReason;
@@ -290,6 +291,8 @@ bool loadDB(const String& filename) {
                     taginfo->LQI = tag["LQI"];
                     taginfo->RSSI = tag["RSSI"];
                     taginfo->temperature = tag["temperature"];
+                    const float rh = tag["humidity"] | -1.0f;
+                    taginfo->humidity = rh >= 0 ? (uint16_t)(rh * 100) + 1 : 0;
                     taginfo->batteryMv = tag["batteryMv"];
                     taginfo->hwType = (uint16_t)tag["hwType"];
                     taginfo->wakeupReason = tag["wakeupReason"];
@@ -494,6 +497,7 @@ HwType getHwType(const uint16_t id) {
             filter["shortlut"] = true;
             filter["zlib_compression"] = true;
             filter["g5_compression"] = true;
+            filter["options"] = true;
             filter["highlight_color"] = true;
             filter["colortable"] = true;
             JsonDocument doc;
@@ -519,6 +523,10 @@ HwType getHwType(const uint16_t id) {
                     hwType.g5 = strtol(doc["g5_compression"], nullptr, 16);
                 } else {
                     hwType.g5 = 0;
+                }
+                hwType.humidity = false;
+                for (JsonVariant option : doc["options"].as<JsonArray>()) {
+                    if (option == "humidity") hwType.humidity = true;
                 }
                 hwType.highlightColor = doc["highlight_color"].is<uint16_t>() ? doc["highlight_color"].as<uint16_t>() : 2;
                 JsonObject colorTable = doc["colortable"];
@@ -557,6 +565,85 @@ bool setVarDB(const std::string& key, const String& value, const bool notify) {
     } else {
         return false;
     }
+}
+
+// The tag drawNew() is drawing right now, so a template can write "own." instead
+// of spelling out its own MAC. Rendering happens only in the loop task, which is
+// also the only reader, so this needs no lock.
+static const tagRecord* renderTag = nullptr;
+
+RenderTagScope::RenderTagScope(const tagRecord* taginfo) {
+    renderTag = taginfo;
+}
+
+RenderTagScope::~RenderTagScope() {
+    renderTag = nullptr;
+}
+
+bool getTagVar(const std::string& name, String& out) {
+    const size_t dot = name.find('.');
+    if (dot == std::string::npos || dot + 1 >= name.size()) return false;
+    const std::string prefix = name.substr(0, dot);
+    const std::string field = name.substr(dot + 1);
+
+    // Held across the field reads below: a record the web task deletes meanwhile
+    // would otherwise be read after it was handed to freeDeletedRecords().
+    TagDBLock lock;
+
+    const tagRecord* taginfo = nullptr;
+    if (prefix == "own") {
+        taginfo = renderTag;
+        if (taginfo == nullptr) return false;
+        // Custom tag data is stored under the real MAC, so "own." has to reach it too.
+        char hexmac[17];
+        mac2hex(taginfo->mac, hexmac);
+        const auto var = varDB.find(std::string(hexmac) + "." + field);
+        if (var != varDB.end()) {
+            out = var->second.value;
+            return true;
+        }
+    } else if (prefix.size() == 12 || prefix.size() == 16) {
+        uint8_t mac[8];
+        if (!hex2mac(String(prefix.c_str()), mac)) return false;
+        taginfo = tagRecord::findByMAC(mac);
+    }
+    if (taginfo == nullptr) return false;
+
+    String key(field.c_str());
+    key.toLowerCase();
+
+    if (key == "mac") {
+        char hexmac[17];
+        mac2hex(taginfo->mac, hexmac);
+        out = String(hexmac);
+    } else if (key == "alias") {
+        out = taginfo->alias;
+    } else if (key == "temperature") {
+        out = String(static_cast<int>(taginfo->temperature));
+    } else if (key == "humidity") {
+        // 0 means the tag reports none; see the humidity block in newproto.cpp.
+        // Answering "unknown" leaves it as the "-" every other missing variable gets.
+        if (taginfo->humidity == 0) return false;
+        // Whole percent, rounded: this number goes on a display, where the
+        // hundredths only make it longer. fillNode() keeps the full precision
+        // for the API.
+        out = String((taginfo->humidity - 1 + 50) / 100);
+    } else if (key == "batterymv") {
+        out = String(static_cast<unsigned int>(taginfo->batteryMv));
+    } else if (key == "battery") {
+        out = String(taginfo->batteryMv / 1000.0, 2);
+    } else if (key == "rssi") {
+        out = String(static_cast<int>(taginfo->RSSI));
+    } else if (key == "lqi") {
+        out = String(static_cast<unsigned int>(taginfo->LQI));
+    } else if (key == "hwtype") {
+        out = String(static_cast<unsigned int>(taginfo->hwType));
+    } else if (key == "ver") {
+        out = String(static_cast<unsigned int>(taginfo->tagSoftwareVersion));
+    } else {
+        return false;
+    }
+    return true;
 }
 
 String getBaseName(const String& filename) {
